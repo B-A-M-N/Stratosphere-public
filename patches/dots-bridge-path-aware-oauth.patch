@@ -1,0 +1,702 @@
+diff --git a/src/dots_bridge/app.py b/src/dots_bridge/app.py
+index 65a11fe..fa16aef 100644
+--- a/src/dots_bridge/app.py
++++ b/src/dots_bridge/app.py
+@@ -1,8 +1,13 @@
+ """ASGI composition: FastMCP owns MCP/OAuth; Starlette adds the application API."""
+ 
++import asyncio
+ import json
++import os
++import re
+ import secrets
++import stat
+ from contextlib import asynccontextmanager
++from pathlib import Path
+ from urllib.parse import urlsplit
+ 
+ from pydantic import ValidationError
+@@ -10,7 +15,7 @@ from starlette.applications import Starlette
+ from starlette.middleware import Middleware
+ from starlette.middleware.trustedhost import TrustedHostMiddleware
+ from starlette.requests import Request
+-from starlette.responses import JSONResponse
++from starlette.responses import JSONResponse, PlainTextResponse
+ from starlette.routing import Mount, Route
+ 
+ from .auth import PersonalOAuth
+@@ -86,15 +91,53 @@ class RequestGuard:
+         await self.app(scope, replay, secured_send)
+ 
+ 
+-def create_app(
+-    settings: Settings, *, bridge: DotsBridge | None = None, start_worker: bool = True
+-) -> Starlette:
+-    """Create a standalone ASGI server, suitable for uvicorn or in-process use.
++_SAFE_RESOURCE_PATH = re.compile(r"^/r/[A-Za-z0-9_-]{3,80}$")
+ 
+-    The lifespan must run to start durable delivery. Run one uvicorn worker;
+-    SQLite leases recover an interrupted delivery after at most 30 seconds.
+-    """
+-    bridge = bridge or DotsBridge(settings)
++
++def _read_bound_resource_base_url(
++    resource_file: Path,
++    *,
++    expected_relay_origin: str | None = None,
++) -> str | None:
++    """Single-fd O_NOFOLLOW + fstat reader for Ocliv --resource-file binding (STS-R17-005, STS-R17-006)."""
++    try:
++        fd = os.open(str(resource_file), os.O_RDONLY | os.O_NOFOLLOW)
++    except OSError:
++        return None
++    try:
++        st = os.fstat(fd)
++        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0:
++            return None
++        if st.st_size <= 0 or st.st_size > 4096:
++            return None
++        raw = os.read(fd, 4097)
++        if len(raw) > 4096:
++            return None
++        s = raw.decode("utf-8", errors="strict").strip().rstrip("/")
++    except (OSError, UnicodeDecodeError):
++        return None
++    finally:
++        os.close(fd)
++    if not s or any(c.isspace() for c in s):
++        return None
++    parsed = urlsplit(s)
++    if parsed.scheme != "https" or not parsed.hostname or parsed.query or parsed.fragment or parsed.username or parsed.password:
++        return None
++    if expected_relay_origin:
++        ep = urlsplit(expected_relay_origin.strip())
++        want_port = f":{ep.port}" if ep.port and ep.port != 443 else ""
++        got_port = f":{parsed.port}" if parsed.port and parsed.port != 443 else ""
++        if ep.scheme != "https" or not ep.hostname or f"https://{parsed.hostname.lower()}{got_port}" != f"https://{ep.hostname.lower()}{want_port}":
++            return None
++    base = s[:-4] if s.endswith("/mcp") else s
++    if not _SAFE_RESOURCE_PATH.fullmatch(urlsplit(base).path.rstrip("/")):
++        return None
++    return base
++
++
++def _create_bound_app(
++    settings: Settings, *, bridge: DotsBridge, start_worker: bool = True, init_bridge: bool = True
++) -> Starlette:
+     auth = PersonalOAuth(
+         db_path=settings.db_path,
+         public_base_url=settings.public_base_url,
+@@ -102,10 +145,12 @@ def create_app(
+         redirect_uri=settings.redirect_uri,
+         client_id=settings.client_id,
+         owner_user_id=settings.owner_user_id,
++        probe_token_file=settings.probe_token_file,
+     )
+     auth.on_revoke = bridge.revoke_subscriptions
+     mcp = create_mcp(bridge, auth)
+     public = urlsplit(settings.public_base_url)
++    public_origin = f"{public.scheme}://{public.netloc}"
+     local_origins = {
+         f"http://127.0.0.1:{settings.port}",
+         f"http://localhost:{settings.port}",
+@@ -117,7 +162,7 @@ def create_app(
+         json_response=True,
+         stateless_http=True,
+         allowed_hosts=allowed_hosts,
+-        allowed_origins=[settings.public_base_url, *local_origins],
++        allowed_origins=[public_origin, *local_origins],
+     )
+ 
+     def authorize(request: Request):
+@@ -244,14 +289,16 @@ def create_app(
+ 
+     @asynccontextmanager
+     async def lifespan(app):
+-        await bridge.initialize()
++        if init_bridge:
++            await bridge.initialize()
+         async with mcp_app.router.lifespan_context(mcp_app):
+             try:
+-                if start_worker:
++                if init_bridge and start_worker:
+                     await bridge.start()
+                 yield
+             finally:
+-                await bridge.close()
++                if init_bridge:
++                    await bridge.close()
+ 
+     app = Starlette(
+         routes=[
+@@ -270,7 +317,7 @@ def create_app(
+         exception_handlers={BridgeError: bridge_error},
+         middleware=[
+             Middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts),
+-            Middleware(RequestGuard, allowed_origins={settings.public_base_url, *local_origins}),
++            Middleware(RequestGuard, allowed_origins={public_origin, *local_origins}),
+         ],
+     )
+     app.state.bridge = bridge
+@@ -279,5 +326,137 @@ def create_app(
+     return app
+ 
+ 
++def create_app(
++    settings: Settings, *, bridge: DotsBridge | None = None, start_worker: bool = True
++) -> Starlette:
++    """Create a standalone ASGI server, suitable for uvicorn or in-process use.
++
++    When `settings.resource_file` is configured (Ocliv `--resource-file` handoff mode),
++    atomically constructs a coherent inner application (TrustedHostMiddleware, RequestGuard,
++    FastMCP allowed_hosts/origins, PersonalOAuth, and SDK resource validation) from the
++    current bound URL, failing closed with `503 resource not configured` when unbound
++    or invalidated (STS-R17-003, STS-R17-004).
++    """
++    bridge = bridge or DotsBridge(settings)
++    if not settings.resource_file:
++        return _create_bound_app(settings, bridge=bridge, start_worker=start_worker, init_bridge=True)
++
++    rf_path = Path(settings.resource_file).expanduser()
++    expected_origin = settings.expected_relay_origin
++    local_api_app = _create_bound_app(settings, bridge=bridge, start_worker=False, init_bridge=False)
++    lock = asyncio.Lock()
++    active: dict[str, object] = {"base_url": None, "app": None}
++    cmd_queue: asyncio.Queue[tuple[str, object, asyncio.Event]] = asyncio.Queue()
++
++    async def _lifecycle_owner() -> None:
++        current_cm = None
++        try:
++            while True:
++                action, payload, done = await cmd_queue.get()
++                try:
++                    if action == "stop":
++                        if current_cm is not None:
++                            await current_cm.__aexit__(None, None, None)
++                            current_cm = None
++                        done.set()
++                        return
++                    if action == "teardown":
++                        if current_cm is not None:
++                            await current_cm.__aexit__(None, None, None)
++                            current_cm = None
++                        done.set()
++                    elif action == "activate":
++                        if current_cm is not None:
++                            await current_cm.__aexit__(None, None, None)
++                            current_cm = None
++                        inner = payload
++                        cm = inner.router.lifespan_context(inner)  # type: ignore[union-attr]
++                        await cm.__aenter__()
++                        current_cm = cm
++                        done.set()
++                except Exception:
++                    done.set()
++        finally:
++            if current_cm is not None:
++                try:
++                    await current_cm.__aexit__(None, None, None)
++                except Exception:
++                    pass
++
++    owner_task_holder: dict[str, asyncio.Task | None] = {"task": None}
++
++    async def _teardown_active() -> None:
++        active["base_url"] = None
++        active["app"] = None
++        if owner_task_holder["task"] is not None:
++            done = asyncio.Event()
++            await cmd_queue.put(("teardown", None, done))
++            await done.wait()
++
++    async def _ensure_bound_app(bound_base: str) -> Starlette:
++        async with lock:
++            if active["base_url"] == bound_base and active["app"] is not None:
++                return active["app"]  # type: ignore[return-value]
++            bound_settings = settings.model_copy(update={"public_base_url": bound_base})
++            inner = _create_bound_app(bound_settings, bridge=bridge, start_worker=False, init_bridge=False)
++            if owner_task_holder["task"] is not None:
++                done = asyncio.Event()
++                await cmd_queue.put(("activate", inner, done))
++                await done.wait()
++            active["base_url"] = bound_base
++            active["app"] = inner
++            return inner
++
++    @asynccontextmanager
++    async def dynamic_lifespan(app):
++        await bridge.initialize()
++        owner_task = asyncio.create_task(_lifecycle_owner())
++        owner_task_holder["task"] = owner_task
++        try:
++            if start_worker:
++                await bridge.start()
++            yield
++        finally:
++            done = asyncio.Event()
++            await cmd_queue.put(("stop", None, done))
++            await done.wait()
++            await owner_task
++            owner_task_holder["task"] = None
++            await bridge.close()
++
++    async def dynamic_asgi(scope, receive, send):
++        if scope["type"] == "lifespan":
++            async with dynamic_lifespan(wrapper):
++                while True:
++                    msg = await receive()
++                    if msg["type"] == "lifespan.startup":
++                        await send({"type": "lifespan.startup.complete"})
++                    elif msg["type"] == "lifespan.shutdown":
++                        await send({"type": "lifespan.shutdown.complete"})
++                        return
++            return
++        if scope["type"] != "http":
++            return
++        path = scope.get("path", "")
++        if path == "/health" or path.startswith("/api/"):
++            await local_api_app(scope, receive, send)
++            return
++        bound_base = _read_bound_resource_base_url(rf_path, expected_relay_origin=expected_origin)
++        if not bound_base:
++            if active["app"] is not None:
++                async with lock:
++                    await _teardown_active()
++            resp = PlainTextResponse("resource not configured\n", status_code=503)
++            await resp(scope, receive, send)
++            return
++        inner = await _ensure_bound_app(bound_base)
++        await inner(scope, receive, send)
++
++    wrapper = Starlette(lifespan=dynamic_lifespan)
++    wrapper.router = dynamic_asgi  # type: ignore[assignment]
++    wrapper.state.bridge = bridge
++    return wrapper
++
++
+ def _invalid_json():
+     raise ValueError("Non-finite JSON number")
+diff --git a/src/dots_bridge/auth.py b/src/dots_bridge/auth.py
+index fb61f36..2910fa2 100644
+--- a/src/dots_bridge/auth.py
++++ b/src/dots_bridge/auth.py
+@@ -14,6 +14,7 @@ import os
+ import re
+ import secrets
+ import sqlite3
++import stat
+ import time
+ from collections.abc import Awaitable, Callable
+ from contextlib import closing
+@@ -34,7 +35,7 @@ from mcp.server.auth.routes import build_metadata
+ from mcp.server.auth.settings import ClientRegistrationOptions, RevocationOptions
+ from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+ from starlette.requests import Request
+-from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
++from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
+ from starlette.routing import Route
+ from starlette.types import ASGIApp, Message, Receive, Scope, Send
+ 
+@@ -72,17 +73,31 @@ class PersonalOAuth(OAuthProvider):
+         redirect_uri: str | None = None,
+         client_id: str = "dots-bridge",
+         owner_user_id: str = "owner",
++        probe_token_file: str | Path | None = None,
+     ) -> None:
+         if len(owner_key) < 32:
+             raise ValueError("owner_key must contain at least 32 characters")
+         if not client_id or not owner_user_id:
+             raise ValueError("client_id and owner_user_id must not be empty")
++        self.probe_token_file: Path | None = Path(probe_token_file).expanduser() if probe_token_file else None
+         base = self._safe_url(public_base_url)
+-        if base.path not in ("", "/"):
+-            raise ValueError("public_base_url must be an origin without a path")
++        raw_path = base.path.rstrip("/")
++        if raw_path and not re.fullmatch(r"/r/[A-Za-z0-9_-]{3,80}", raw_path):
++            raise ValueError("public_base_url path must be empty or a validated /r/<publication_id> route")
+         self.base = public_base_url.rstrip("/")
++        self.base_path = raw_path
+         self.origin = f"{base.scheme}://{base.netloc}"
+         self.resource = f"{self.base}/mcp"
++        if self.base_path:
++            self.issuer = f"{self.base}/oauth"
++            self.consent_path = f"{self.base_path}/oauth/consent"
++            self.consent_url = f"{self.issuer}/consent"
++            self.prm_url = f"{self.origin}/.well-known/oauth-protected-resource{self.base_path}/mcp"
++        else:
++            self.issuer = self.base
++            self.consent_path = "/consent"
++            self.consent_url = f"{self.base}/consent"
++            self.prm_url = f"{self.origin}/.well-known/oauth-protected-resource/mcp"
+         self.secure_cookie = base.scheme == "https"
+         self.redirect_uri = redirect_uri
+         self.client_id = client_id
+@@ -103,7 +118,9 @@ class PersonalOAuth(OAuthProvider):
+         self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+         self._initialize()
+         super().__init__(
+-            base_url=self.base,
++            base_url=self.issuer,
++            resource_base_url=self.base,
++            issuer_url=self.issuer,
+             # Authorization is checked per action: event reads and final replies
+             # have distinct scopes. Requiring both here would reject narrowed
+             # tokens before FastMCP's tool/extension checks can run.
+@@ -276,7 +293,7 @@ class PersonalOAuth(OAuthProvider):
+             )
+ 
+         await self._db(save)
+-        return f"{self.base}/consent?{urlencode({'request_id': request_id})}"
++        return f"{self.consent_url}?{urlencode({'request_id': request_id})}"
+ 
+     async def load_authorization_code(
+         self, client: OAuthClientInformationFull, authorization_code: str
+@@ -419,6 +436,59 @@ class PersonalOAuth(OAuthProvider):
+ 
+         return await self._db(exchange)
+ 
++    def _match_scoped_readiness_probe(self, token: str) -> AccessToken | None:
++        """Validate a narrowly scoped, owner-only 0600 readiness probe token with empty scopes (STS-R17-002).
++
++        Grants zero tool-execution scopes (`scopes=[]`): FastMCP's real `initialize` and `tools/list`
++        succeed, while all tool calls (`events:read`, `messages:reply`, etc.) are denied by real scope checks.
++        """
++        if self.probe_token_file is None or not token:
++            return None
++        try:
++            fd = os.open(str(self.probe_token_file), os.O_RDONLY | os.O_NOFOLLOW)
++        except OSError:
++            return None
++        try:
++            st = os.fstat(fd)
++            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0:
++                return None
++            if st.st_size <= 0 or st.st_size > 4096:
++                return None
++            raw = os.read(fd, 4097)
++            if len(raw) > 4096:
++                return None
++            text = raw.decode("utf-8", errors="strict")
++        except (OSError, UnicodeDecodeError):
++            return None
++        finally:
++            os.close(fd)
++
++        expected = ""
++        expires_at: int | None = None
++        for line in text.splitlines():
++            line = line.strip()
++            if line.startswith("OCLIV_UPSTREAM_MCP_TOKEN="):
++                expected = line.split("=", 1)[1].strip()
++            elif line.startswith("STRATOSPHERE_PROBE_EXPIRES_AT="):
++                try:
++                    expires_at = int(float(line.split("=", 1)[1].strip()))
++                except ValueError:
++                    return None
++        if not expected or not secrets.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
++            return None
++        now_i = int(time.time())
++        if expires_at is not None and now_i > expires_at:
++            return None
++        return AccessToken(
++            token=token,
++            client_id=f"{self.client_id}-readiness-probe",
++            scopes=[],
++            expires_at=expires_at or (now_i + 300),
++            resource=self.resource,
++            subject=self.owner_user_id,
++            claims={"sub": self.owner_user_id, "readiness_probe": True},
++        )
++
+     async def load_access_token(self, token: str) -> AccessToken | None:
+         def load(db: sqlite3.Connection) -> AccessToken | None:
+             row = db.execute(
+@@ -439,7 +509,10 @@ class PersonalOAuth(OAuthProvider):
+                 claims={"sub": row["subject"]},
+             )
+ 
+-        return await self._db(load)
++        found = await self._db(load)
++        if found is not None:
++            return found
++        return self._match_scoped_readiness_probe(token)
+ 
+     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
+         digest = self._digest(token.token)
+@@ -498,7 +571,7 @@ class PersonalOAuth(OAuthProvider):
+             "<p>Allow dots to receive your external messages "
+             "and send replies or proactive messages.</p>"
+             f"<p>Requested permissions:</p><ul>{scopes}</ul>"
+-            '<form method="post" action="/consent">'
++            f'<form method="post" action="{html.escape(self.consent_path)}">'
+             f'<input type="hidden" name="request_id" value="{html.escape(request_id)}">'
+             '<label>Owner key <input type="password" name="owner_key" required '
+             'autocomplete="off"></label><button type="submit">Allow</button>'
+@@ -517,7 +590,7 @@ class PersonalOAuth(OAuthProvider):
+             httponly=True,
+             secure=self.secure_cookie,
+             samesite="strict",
+-            path="/consent",
++            path=self.consent_path,
+         )
+         return response
+ 
+@@ -538,28 +611,48 @@ class PersonalOAuth(OAuthProvider):
+         return {name: items[0] for name, items in values.items()}
+ 
+     async def _consent_post(self, request: Request) -> Response:
++        import logging as _logging
++
++        _log = _logging.getLogger("dots_bridge.auth")
+         if request.headers.get("origin") != self.origin:
++            _log.warning("consent_post_rejected reason=origin_mismatch")
+             return self._error("Invalid request origin", 403)
+         try:
+             form = await self._consent_form(request)
+         except (ValueError, UnicodeError):
++            _log.warning("consent_post_rejected reason=invalid_form")
+             return self._error("Invalid consent form")
+         request_id = form.get("request_id", "")
+-        if not self.check_owner_key(form.get("owner_key", "")):
++        raw_owner_key = form.get("owner_key", "")
++        has_csrf_cookie = bool(request.cookies.get(self.COOKIE, ""))
++        if not self.check_owner_key(raw_owner_key):
++            _log.warning(
++                "consent_post_rejected reason=owner_key_mismatch has_csrf_cookie=%s owner_key_len=%d stripped_matches=%s",
++                has_csrf_cookie,
++                len(raw_owner_key),
++                self.check_owner_key(raw_owner_key.strip()),
++            )
+             return self._error("Invalid or expired login", 403)
+         csrf_digest = self._digest(request.cookies.get(self.COOKIE, ""))
+         code = secrets.token_urlsafe(32)
++        reject_reason = {"reason": "unknown"}
+ 
+         def approve(db: sqlite3.Connection) -> AuthorizationParams | None:
+             row = db.execute(
+                 "SELECT * FROM oauth_pending WHERE request_hash=?", (self._digest(request_id),)
+             ).fetchone()
+-            if row is None or not row["csrf_hash"]:
++            if row is None:
++                reject_reason["reason"] = "pending_missing_or_expired"
++                return None
++            if not row["csrf_hash"]:
++                reject_reason["reason"] = "pending_missing_csrf_hash"
+                 return None
+             params = self._deserialize_params(row["params"])
+             if params is None:
++                reject_reason["reason"] = "params_deserialization_mismatch"
+                 return None
+             if not secrets.compare_digest(csrf_digest, row["csrf_hash"]):
++                reject_reason["reason"] = "csrf_cookie_missing" if not has_csrf_cookie else "csrf_cookie_mismatch"
+                 return None
+             db.execute(
+                 "DELETE FROM oauth_pending WHERE request_hash=?", (self._digest(request_id),)
+@@ -572,8 +665,13 @@ class PersonalOAuth(OAuthProvider):
+ 
+         params = await self._db(approve)
+         if params is None:
++            _log.warning(
++                "consent_post_rejected reason=%s has_csrf_cookie=%s",
++                reject_reason["reason"],
++                has_csrf_cookie,
++            )
+             return self._error("Invalid or expired login", 403)
+-        query = {"code": code}
++        query = {"code": code, "iss": self.issuer}
+         if params.state is not None:
+             query["state"] = params.state
+         redirect = str(params.redirect_uri)
+@@ -583,7 +681,7 @@ class PersonalOAuth(OAuthProvider):
+         )
+         response.delete_cookie(
+             self.COOKIE,
+-            path="/consent",
++            path=self.consent_path,
+             secure=self.secure_cookie,
+             httponly=True,
+             samesite="strict",
+@@ -606,32 +704,110 @@ class PersonalOAuth(OAuthProvider):
+         metadata.revocation_endpoint_auth_methods_supported = ["none"]
+ 
+         async def authorization_metadata(request: Request) -> Response:
++            doc = metadata.model_dump(mode="json", exclude_none=True)
++            doc["issuer"] = self.issuer
++            doc["authorization_response_iss_parameter_supported"] = True
+             return JSONResponse(
+-                metadata.model_dump(mode="json", exclude_none=True),
++                doc,
++                headers={"Access-Control-Allow-Origin": "*", **self.HEADERS},
++            )
++
++        async def protected_resource_metadata(request: Request) -> Response:
++            return JSONResponse(
++                {
++                    "resource": self.resource,
++                    "authorization_servers": [self.issuer],
++                    "scopes_supported": list(self.SCOPES),
++                    "bearer_methods_supported": ["header"],
++                },
+                 headers={"Access-Control-Allow-Origin": "*", **self.HEADERS},
+             )
+ 
+         normalized_routes = []
++        extra_oauth_routes = []
++        has_prm_mcp = False
+         for route in routes:
+             if route.path == "/.well-known/oauth-authorization-server":
+                 normalized_routes.append(
+                     Route(route.path, authorization_metadata, methods=["GET", "OPTIONS"])
+                 )
++            elif route.path == "/.well-known/oauth-protected-resource/mcp":
++                has_prm_mcp = True
++                normalized_routes.append(
++                    Route(route.path, protected_resource_metadata, methods=["GET", "OPTIONS"])
++                )
+             elif route.path == "/revoke":
++                revoke_app = self._public_revoke_endpoint(route.app)
+                 normalized_routes.append(
+-                    Route(
+-                        route.path,
+-                        self._public_revoke_endpoint(route.app),
+-                        methods=["POST", "OPTIONS"],
++                    Route(route.path, revoke_app, methods=["POST", "OPTIONS"])
++                )
++                if self.base_path:
++                    extra_oauth_routes.append(
++                        Route("/oauth/revoke", revoke_app, methods=["POST", "OPTIONS"])
+                     )
++            elif route.path == "/authorize":
++                auth_app = self._rfc9207_authorize_endpoint(route.app)
++                normalized_routes.append(
++                    Route(route.path, auth_app, methods=route.methods)
+                 )
++                if self.base_path:
++                    extra_oauth_routes.append(
++                        Route("/oauth/authorize", auth_app, methods=route.methods)
++                    )
+             else:
+                 normalized_routes.append(route)
+-        routes = normalized_routes
++                if self.base_path and route.path == "/token":
++                    extra_oauth_routes.append(
++                        Route(f"/oauth{route.path}", route.app, methods=route.methods)
++                    )
++        routes = normalized_routes + extra_oauth_routes
++        if not has_prm_mcp:
++            routes.append(
++                Route("/.well-known/oauth-protected-resource/mcp", protected_resource_metadata, methods=["GET", "OPTIONS"])
++            )
+         routes.append(Route("/consent", self._consent_get, methods=["GET"]))
+         routes.append(Route("/consent", self._consent_post, methods=["POST"]))
++        if self.base_path:
++            routes.append(Route("/oauth/consent", self._consent_get, methods=["GET"]))
++            routes.append(Route("/oauth/consent", self._consent_post, methods=["POST"]))
+         return routes
+ 
++    def _rfc9207_authorize_endpoint(self, endpoint: ASGIApp) -> ASGIApp:
++        """Ensure RFC 9207 `iss` parameter is included on every error redirect to redirect_uri."""
++        issuer = self.issuer
++        expected_redirect = self.redirect_uri
++
++        async def wrapped(scope: Scope, receive: Receive, send: Send) -> None:
++            async def send_with_iss(message: Message) -> None:
++                if (
++                    message.get("type") == "http.response.start"
++                    and message.get("status") in (302, 303)
++                    and expected_redirect
++                ):
++                    raw_headers = list(message.get("headers", []))
++                    new_headers = []
++                    for k, v in raw_headers:
++                        if k.lower() == b"location":
++                            loc = v.decode("latin-1")
++                            if loc.startswith(expected_redirect):
++                                parts = urlsplit(loc)
++                                q_items = parse_qs(parts.query, keep_blank_values=True)
++                                if "iss" not in q_items:
++                                    sep = "&" if parts.query else "?"
++                                    loc = loc + sep + urlencode({"iss": issuer})
++                                    v = loc.encode("latin-1")
++                        new_headers.append((k, v))
++                    message = {**message, "headers": new_headers}
++                await send(message)
++
++            await endpoint(scope, receive, send_with_iss)
++
++        class RFC9207AuthorizeAdapter:
++            async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
++                await wrapped(scope, receive, send)
++
++        return RFC9207AuthorizeAdapter()
++
+     @staticmethod
+     def _public_revoke_endpoint(endpoint: ASGIApp) -> ASGIApp:
+         """Adapt one SDK schema quirk; all revocation processing stays in SDK.
+diff --git a/src/dots_bridge/config.py b/src/dots_bridge/config.py
+index 89884f8..c535595 100644
+--- a/src/dots_bridge/config.py
++++ b/src/dots_bridge/config.py
+@@ -1,10 +1,13 @@
+ import json
+ import os
++import re
+ import secrets
+ import tomllib
+ from pathlib import Path
+ from urllib.parse import urlsplit
+ 
++_SAFE_PUBLIC_PATH = re.compile(r"^/r/[A-Za-z0-9_-]{3,80}$")
++
+ from cryptography.fernet import Fernet
+ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+ 
+@@ -15,6 +18,9 @@ class Settings(BaseModel):
+     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+ 
+     public_base_url: str = "http://127.0.0.1:8765"
++    resource_file: str | None = None
++    expected_relay_origin: str | None = None
++    probe_token_file: str | None = None
+     redirect_uri: str | None = None
+     client_id: str = "dots-bridge"
+     owner_user_id: str = "owner"
+@@ -36,17 +42,27 @@ class Settings(BaseModel):
+         value = value.rstrip("/")
+         parsed = urlsplit(value)
+         local = parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
++        bad_path = False
++        if parsed.path:
++            segs = parsed.path.split("/")[1:]
++            if (
++                not _SAFE_PUBLIC_PATH.fullmatch(parsed.path)
++                or any(seg in ("", ".", "..") for seg in segs)
++            ):
++                bad_path = True
+         if (
+             not parsed.hostname
+             or (parsed.scheme != "https" and not local)
+-            or parsed.path
++            or bad_path
+             or parsed.query
+             or parsed.fragment
+             or parsed.username is not None
+             or parsed.password is not None
+             or any(c.isspace() for c in value)
+         ):
+-            raise ValueError("public_base_url must be an HTTPS origin (HTTP only on loopback)")
++            raise ValueError(
++                "public_base_url must be an HTTPS origin or validated publication path (HTTP only on loopback)"
++            )
+         _ = parsed.port
+         return value
+ 
+@@ -79,7 +95,7 @@ class Settings(BaseModel):
+         path = Path(path).expanduser().resolve()
+         with path.open("rb") as source:
+             values = tomllib.load(source)
+-        for name in ("owner_key", "api_key", "storage_key"):
++        for name in ("owner_key", "api_key", "storage_key", "resource_file", "expected_relay_origin", "probe_token_file"):
+             if override := os.environ.get("DOTS_BRIDGE_" + name.upper()):
+                 values[name] = override
+         settings = cls.model_validate(values)

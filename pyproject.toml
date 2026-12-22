@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stratosphere"
+version = "0.1.0"
+description = "Unified programmatic remote control for existing hosted personal and ephemeral AI agents."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{ name = "Stratosphere contributors" }]
+dependencies = [
+  "fastapi>=0.104",
+  "uvicorn[standard]>=0.24",
+  "pydantic>=2.5",
+  "pydantic-settings>=2.1",
+  "httpx>=0.25",
+  "click>=8.1,<8.2",
+  "typer>=0.9",
+  "mcp>=1.0",
+  "sqlalchemy>=2.0",
+  "websockets>=12",
+  "python-dotenv>=1.0",
+  "cryptography>=42",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.4", "pytest-asyncio>=0.21", "pytest-cov>=4.1", "respx>=0.20"]
+dots = ["dots-bridge>=0.6"]
+muse = ["curl_cffi>=0.11", "noiseprotocol>=0.3", "protobuf>=5.0"]
+genai = ["google-genai>=1.0"]
+
+[project.scripts]
+stratosphere = "stratosphere.cli.main:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["src"]

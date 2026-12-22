@@ -1,0 +1,43 @@
+# Secrets and local state
+.stratosphere/
+runtime/
+.dots-bridge*/
+.muse-config*/
+bridge*.toml
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.enc
+*.key
+*.tmp
+*.pid
+*.sock
+.env
+.env.*
+*credentials*.json
+*cookies*.json
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.eggs/
+*.egg-info/
+dist/
+build/
+.venv/
+.venv*/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Nested upstream clones / vendor checkouts
+research/upstream/
+vendor/
+
+# Misc
+.DS_Store
+*.log

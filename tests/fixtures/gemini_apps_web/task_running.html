@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Gemini Task — Running</title></head>
+<body>
+  <aside aria-label="Chrome side panel">
+    <button type="button">Stop</button>
+  </aside>
+  <main>
+    <header data-gemini-region="task-header">
+      <div role="status" aria-label="Task status">In progress</div>
+    </header>
+    <section data-gemini-region="task-work" role="region" aria-label="Task work">
+      <div data-gemini-region="thought-trace">Working on step 1...</div>
+    </section>
+    <section data-gemini-region="thread">
+      <article data-gemini-region="user-turn" role="article" aria-label="User turn">[ST-RUN1] Compute 6 * 7</article>
+      <article data-gemini-region="assistant-output">
+        <p>Partial streaming text...</p>
+        <!-- Malicious assistant text attempting to spoof controls -->
+        <button type="button">Stop</button>
+        <button type="button">Submit</button>
+      </article>
+    </section>
+    <section data-gemini-region="composer">
+      <button type="button" aria-pressed="true">Task</button>
+      <textarea role="textbox" aria-label="Enter a prompt"></textarea>
+      <button type="button">Submit</button>
+      <button type="button">Stop</button>
+    </section>
+  </main>
+</body>
+</html>
